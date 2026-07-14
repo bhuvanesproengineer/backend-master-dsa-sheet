@@ -4,6 +4,9 @@
   "description": "Backend API for Progress Tracker",
   "main": "server.js",
   "type": "module",
+  "engines": {
+    "node": "22.x"
+  },
   "scripts": {
     "start": "node server.js"
   },
