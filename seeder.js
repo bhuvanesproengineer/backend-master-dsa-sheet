@@ -1,4 +1,4 @@
-import { allQuery, getQuery, runQuery } from './db.js';
+import { StriverProblem, NeetCodeProblem } from './db.js';
 
 const STRIVER_API_URL = 'https://raw.githubusercontent.com/hitarth-gg/CP/main/striver-a2z.json';
 const NEETCODE_API_URL = 'https://raw.githubusercontent.com/ascherj/neetcode-250-guide/main/neetcode_250_complete.json';
@@ -23,26 +23,26 @@ export function normalizeUrl(url) {
 }
 
 export async function seedDatabaseIfNeeded() {
-  const striverCount = await getQuery('SELECT COUNT(*) as count FROM StriverProblems');
-  const neetcodeCount = await getQuery('SELECT COUNT(*) as count FROM NeetCodeProblems');
+  const striverCount = await StriverProblem.countDocuments();
+  const neetcodeCount = await NeetCodeProblem.countDocuments();
 
-  if (striverCount.count > 0 && neetcodeCount.count > 0) {
-    console.log(`Database already seeded (${striverCount.count} Striver, ${neetcodeCount.count} NeetCode). Skipping API seed.`);
+  if (striverCount > 0 && neetcodeCount > 0) {
+    console.log(`Database already seeded (${striverCount} Striver, ${neetcodeCount} NeetCode). Skipping API seed.`);
     return;
   }
 
-  console.log('Seeding database from external APIs...');
+  console.log('Seeding MongoDB database from external APIs...');
 
   try {
     // 1. Seed Striver Problems
-    if (striverCount.count === 0) {
+    if (striverCount === 0) {
       console.log('Fetching Striver dataset...');
       const response = await fetch(STRIVER_API_URL);
       if (!response.ok) throw new Error(`Failed to fetch Striver API: ${response.statusText}`);
       const striverData = await response.json();
 
-      await runQuery('BEGIN TRANSACTION');
-      let striverInserted = 0;
+      const striverDocs = [];
+      let striverInsertedCount = 0;
 
       for (const stepObj of striverData) {
         const step_no = stepObj.step_no;
@@ -53,68 +53,73 @@ export async function seedDatabaseIfNeeded() {
           const sub_step_title = subStepObj.sub_step_title;
 
           for (const topicObj of (subStepObj.topics || [])) {
-            const id = topicObj.id || `striver_${striverInserted + 1}`;
+            striverInsertedCount++;
+            const id = topicObj.id || `striver_${striverInsertedCount}`;
             const question_title = topicObj.question_title || 'Untitled';
             const difficulty = normalizeDifficulty(topicObj.difficulty);
             const lc_link = topicObj.lc_link || null;
             const yt_link = topicObj.yt_link || null;
             const editorial_link = topicObj.editorial_link || null;
             const plus_link = topicObj.plus_link || null;
-            const company_tags = typeof topicObj.company_tags === 'object' ? JSON.stringify(topicObj.company_tags) : (topicObj.company_tags || null);
-            const topic = typeof topicObj.ques_topic === 'object' ? JSON.stringify(topicObj.ques_topic) : (topicObj.ques_topic || null);
+            const company_tags = topicObj.company_tags || null;
+            const topic = topicObj.ques_topic || null;
 
-            await runQuery(
-              `INSERT OR IGNORE INTO StriverProblems (
-                id, question_title, difficulty, lc_link, yt_link, editorial_link, plus_link,
-                company_tags, topic, step, substep, step_title, sub_step_title
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-              [
-                id, question_title, difficulty, lc_link, yt_link, editorial_link, plus_link,
-                company_tags, topic, step_no, sub_step_no, step_title, sub_step_title
-              ]
-            );
-            striverInserted++;
+            striverDocs.push({
+              id,
+              question_title,
+              difficulty,
+              lc_link,
+              yt_link,
+              editorial_link,
+              plus_link,
+              company_tags,
+              topic,
+              step: step_no,
+              substep: sub_step_no,
+              step_title,
+              sub_step_title
+            });
           }
         }
       }
-      await runQuery('COMMIT');
-      console.log(`Successfully seeded ${striverInserted} Striver problems into SQLite.`);
+
+      if (striverDocs.length > 0) {
+        await StriverProblem.insertMany(striverDocs, { ordered: false });
+        console.log(`Successfully seeded ${striverDocs.length} Striver problems into MongoDB.`);
+      }
     }
 
     // 2. Seed NeetCode Problems
-    if (neetcodeCount.count === 0) {
+    if (neetcodeCount === 0) {
       console.log('Fetching NeetCode dataset...');
       const response = await fetch(NEETCODE_API_URL);
       if (!response.ok) throw new Error(`Failed to fetch NeetCode API: ${response.statusText}`);
       const neetcodeData = await response.json();
       const problemsArray = neetcodeData.problems || neetcodeData;
 
-      await runQuery('BEGIN TRANSACTION');
-      let neetcodeInserted = 0;
+      const neetcodeDocs = [];
+      let index = 1;
 
       for (const item of problemsArray) {
-        await runQuery(
-          `INSERT OR IGNORE INTO NeetCodeProblems (
-            name, difficulty, category, slug, leetcode_url, neetcode_url
-          ) VALUES (?, ?, ?, ?, ?, ?)`,
-          [
-            item.name,
-            normalizeDifficulty(item.difficulty),
-            item.category || 'Uncategorized',
-            item.slug || '',
-            item.leetcode_url || '',
-            item.neetcode_url || ''
-          ]
-        );
-        neetcodeInserted++;
+        neetcodeDocs.push({
+          id: index++,
+          name: item.name,
+          difficulty: normalizeDifficulty(item.difficulty),
+          category: item.category || 'Uncategorized',
+          slug: item.slug || '',
+          leetcode_url: item.leetcode_url || '',
+          neetcode_url: item.neetcode_url || ''
+        });
       }
-      await runQuery('COMMIT');
-      console.log(`Successfully seeded ${neetcodeInserted} NeetCode problems into SQLite.`);
+
+      if (neetcodeDocs.length > 0) {
+        await NeetCodeProblem.insertMany(neetcodeDocs, { ordered: false });
+        console.log(`Successfully seeded ${neetcodeDocs.length} NeetCode problems into MongoDB.`);
+      }
     }
 
   } catch (error) {
-    console.error('Error during database seeding:', error);
-    try { await runQuery('ROLLBACK'); } catch (_) {}
+    console.error('Error during MongoDB database seeding:', error);
     throw error;
   }
 }

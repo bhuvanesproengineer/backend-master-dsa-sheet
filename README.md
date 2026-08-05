@@ -30,7 +30,8 @@ npm run dev
 ## Environment Variables
 
 ```
-PORT=
-MONGO_URI=
-JWT_SECRET=
+PORT=5000
+MONGODB_URI=mongodb://127.0.0.1:27017/dsa_sheet_hub
+JWT_SECRET=your_jwt_secret_here
 ```
+

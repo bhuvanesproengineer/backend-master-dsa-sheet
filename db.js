@@ -1,112 +1,72 @@
-import sqlite3 from 'sqlite3';
-import path from 'path';
-import { fileURLToPath } from 'url';
+import mongoose from 'mongoose';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+const MONGODB_URI = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/dsa_sheet_hub';
 
-const dbPath = path.join(__dirname, 'database.db');
-
-export const db = new sqlite3.Database(dbPath, (err) => {
-  if (err) {
-    console.error('Error opening database', err.message);
-  } else {
-    console.log('Connected to SQLite database at:', dbPath);
+export async function connectDB() {
+  try {
+    const conn = await mongoose.connect(MONGODB_URI);
+    console.log(`Connected to MongoDB database at: ${conn.connection.host}/${conn.connection.name}`);
+    return conn;
+  } catch (error) {
+    console.error('Error connecting to MongoDB:', error.message);
+    throw error;
   }
+}
+
+// User Schema
+const userSchema = new mongoose.Schema({
+  username: { type: String, required: true, unique: true, trim: true },
+  email: { type: String, required: true, unique: true, trim: true, lowercase: true },
+  password_hash: { type: String, required: true },
+  created_at: { type: Date, default: Date.now }
 });
 
-// Utility functions for async query execution
-export const runQuery = (sql, params = []) => {
-  return new Promise((resolve, reject) => {
-    db.run(sql, params, function (err) {
-      if (err) reject(err);
-      else resolve(this);
-    });
-  });
-};
+// Virtual aliases for password and createdAt compatibility
+userSchema.virtual('password').get(function() { return this.password_hash; });
+userSchema.virtual('createdAt').get(function() { return this.created_at; });
+userSchema.set('toJSON', { virtuals: true });
+userSchema.set('toObject', { virtuals: true });
 
-export const allQuery = (sql, params = []) => {
-  return new Promise((resolve, reject) => {
-    db.all(sql, params, (err, rows) => {
-      if (err) reject(err);
-      else resolve(rows);
-    });
-  });
-};
+// User Progress Schema
+const userProgressSchema = new mongoose.Schema({
+  user_id: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+  problem_url: { type: String, required: true },
+  completed: { type: Boolean, default: true },
+  completed_at: { type: Date, default: Date.now }
+});
 
-export const getQuery = (sql, params = []) => {
-  return new Promise((resolve, reject) => {
-    db.get(sql, params, (err, row) => {
-      if (err) reject(err);
-      else resolve(row);
-    });
-  });
-};
+// Compound unique index for user_id + problem_url
+userProgressSchema.index({ user_id: 1, problem_url: 1 }, { unique: true });
 
-export async function initDatabase() {
-  await runQuery(`
-    CREATE TABLE IF NOT EXISTS StriverProblems (
-      id TEXT PRIMARY KEY,
-      question_title TEXT,
-      difficulty TEXT,
-      lc_link TEXT,
-      yt_link TEXT,
-      editorial_link TEXT,
-      plus_link TEXT,
-      company_tags TEXT,
-      topic TEXT,
-      step INTEGER,
-      substep INTEGER,
-      step_title TEXT,
-      sub_step_title TEXT
-    );
-  `);
+// Striver Problems Schema
+const striverProblemSchema = new mongoose.Schema({
+  id: { type: String, required: true, unique: true, index: true },
+  question_title: { type: String, default: 'Untitled' },
+  difficulty: { type: String, default: 'Medium' },
+  lc_link: { type: String, default: null },
+  yt_link: { type: String, default: null },
+  editorial_link: { type: String, default: null },
+  plus_link: { type: String, default: null },
+  company_tags: { type: mongoose.Schema.Types.Mixed, default: null },
+  topic: { type: mongoose.Schema.Types.Mixed, default: null },
+  step: { type: Number },
+  substep: { type: Number },
+  step_title: { type: String },
+  sub_step_title: { type: String }
+});
 
-  await runQuery(`
-    CREATE TABLE IF NOT EXISTS NeetCodeProblems (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT,
-      difficulty TEXT,
-      category TEXT,
-      slug TEXT,
-      leetcode_url TEXT,
-      neetcode_url TEXT
-    );
-  `);
+// NeetCode Problems Schema
+const neetCodeProblemSchema = new mongoose.Schema({
+  id: { type: Number, index: true },
+  name: { type: String, required: true },
+  difficulty: { type: String, default: 'Medium' },
+  category: { type: String, default: 'Uncategorized' },
+  slug: { type: String, default: '' },
+  leetcode_url: { type: String, default: '' },
+  neetcode_url: { type: String, default: '' }
+});
 
-  await runQuery(`
-    CREATE TABLE IF NOT EXISTS Users (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      username TEXT UNIQUE NOT NULL,
-      email TEXT UNIQUE NOT NULL,
-      password_hash TEXT NOT NULL,
-      created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-    );
-  `);
-
-  // Migration check: Ensure UserProgress has user_id column
-  try {
-    const tableInfo = await allQuery('PRAGMA table_info(UserProgress)');
-    const hasUserId = tableInfo.some(col => col.name === 'user_id');
-    if (tableInfo.length > 0 && !hasUserId) {
-      console.log('Migrating UserProgress table to include user_id...');
-      await runQuery('DROP TABLE UserProgress');
-    }
-  } catch (e) {
-    // Table might not exist yet
-  }
-
-  await runQuery(`
-    CREATE TABLE IF NOT EXISTS UserProgress (
-      id INTEGER PRIMARY KEY AUTOINCREMENT,
-      user_id INTEGER NOT NULL,
-      problem_url TEXT NOT NULL,
-      completed INTEGER DEFAULT 1,
-      completed_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-      UNIQUE(user_id, problem_url),
-      FOREIGN KEY(user_id) REFERENCES Users(id) ON DELETE CASCADE
-    );
-  `);
-
-  console.log('Database tables initialized (StriverProblems, NeetCodeProblems, Users, UserProgress).');
-}
+export const User = mongoose.model('User', userSchema);
+export const UserProgress = mongoose.model('UserProgress', userProgressSchema);
+export const StriverProblem = mongoose.model('StriverProblem', striverProblemSchema);
+export const NeetCodeProblem = mongoose.model('NeetCodeProblem', neetCodeProblemSchema);

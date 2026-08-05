@@ -1,10 +1,11 @@
+import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import { fileURLToPath } from 'url';
 import path from 'path';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
-import { db, initDatabase, allQuery, runQuery, getQuery } from './db.js';
+import { connectDB, User, UserProgress, StriverProblem, NeetCodeProblem } from './db.js';
 import { seedDatabaseIfNeeded, normalizeUrl } from './seeder.js';
 import { authenticateToken, JWT_SECRET } from './middleware/auth.js';
 
@@ -24,10 +25,10 @@ app.use(express.static(path.join(__dirname, '../frontend')));
 
 // Helper: Fetch all problems and compute derived sets for a specific user ID
 async function getProcessedDatasets(userId) {
-  const striverRows = await allQuery('SELECT * FROM StriverProblems');
-  const neetcodeRows = await allQuery('SELECT * FROM NeetCodeProblems');
+  const striverRows = await StriverProblem.find({}).lean();
+  const neetcodeRows = await NeetCodeProblem.find({}).lean();
   const progressRows = userId
-    ? await allQuery('SELECT problem_url, completed FROM UserProgress WHERE user_id = ? AND completed = 1', [userId])
+    ? await UserProgress.find({ user_id: userId, completed: true }).lean()
     : [];
 
   const completedSet = new Set(progressRows.map(r => normalizeUrl(r.problem_url)));
@@ -136,9 +137,15 @@ async function getProcessedDatasets(userId) {
 // AUTHENTICATION API ENDPOINTS
 // ---------------------------------------------------------------------------
 
+// Helper: Escape regex special characters
+function escapeRegex(str) {
+  if (!str || typeof str !== 'string') return '';
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 // Signup
 app.post('/api/auth/signup', async (req, res) => {
-  const { username, email, password, confirmPassword } = req.body;
+  const { username, email, password, confirmPassword } = req.body || {};
 
   if (!username || !email || !password) {
     return res.status(400).json({ error: 'Username, email, and password are required' });
@@ -148,38 +155,47 @@ app.post('/api/auth/signup', async (req, res) => {
     return res.status(400).json({ error: 'Passwords do not match' });
   }
 
-  if (password.length < 6) {
+  if (String(password).length < 6) {
     return res.status(400).json({ error: 'Password must be at least 6 characters long' });
   }
 
   try {
-    // Check if username or email already exists
-    const existingUser = await getQuery(
-      'SELECT id, username, email FROM Users WHERE username = ? OR email = ?',
-      [username.trim(), email.trim().toLowerCase()]
-    );
+    const cleanUsername = String(username).trim();
+    const cleanEmail = String(email).trim().toLowerCase();
 
-    if (existingUser) {
-      if (existingUser.username.toLowerCase() === username.trim().toLowerCase()) {
-        return res.status(400).json({ error: 'Username is already taken' });
-      }
+    // Check if username already exists
+    const existingUsername = await User.findOne({
+      username: new RegExp(`^${escapeRegex(cleanUsername)}$`, 'i')
+    }).lean();
+
+    if (existingUsername) {
+      return res.status(400).json({ error: 'Username is already taken' });
+    }
+
+    // Check if email already exists
+    const existingEmail = await User.findOne({
+      email: cleanEmail
+    }).lean();
+
+    if (existingEmail) {
       return res.status(400).json({ error: 'Email is already registered' });
     }
 
     // Hash password
-    const password_hash = await bcrypt.hash(password, 10);
+    const password_hash = await bcrypt.hash(String(password), 10);
 
-    // Insert user into DB
-    const result = await runQuery(
-      'INSERT INTO Users (username, email, password_hash) VALUES (?, ?, ?)',
-      [username.trim(), email.trim().toLowerCase(), password_hash]
-    );
+    // Create user in MongoDB
+    const newUser = await User.create({
+      username: cleanUsername,
+      email: cleanEmail,
+      password_hash
+    });
 
-    const userId = result.lastID;
+    const userIdStr = newUser._id.toString();
 
     // Generate JWT
     const token = jwt.sign(
-      { id: userId, username: username.trim(), email: email.trim().toLowerCase() },
+      { id: userIdStr, username: cleanUsername, email: cleanEmail },
       JWT_SECRET,
       { expiresIn: '7d' }
     );
@@ -187,7 +203,7 @@ app.post('/api/auth/signup', async (req, res) => {
     res.status(201).json({
       success: true,
       token,
-      user: { id: userId, username: username.trim(), email: email.trim().toLowerCase() }
+      user: { id: userIdStr, username: cleanUsername, email: cleanEmail }
     });
   } catch (error) {
     console.error('Signup error:', error);
@@ -197,31 +213,47 @@ app.post('/api/auth/signup', async (req, res) => {
 
 // Login
 app.post('/api/auth/login', async (req, res) => {
-  const { identifier, password } = req.body;
+  const { identifier, password } = req.body || {};
 
-  if (!identifier || !password) {
+  // 1. Validate required fields (400)
+  if (!identifier || typeof identifier !== 'string' || !identifier.trim() ||
+      !password || typeof password !== 'string' || !password.trim()) {
     return res.status(400).json({ error: 'Username/Email and password are required' });
   }
 
   try {
-    const cleanId = identifier.trim();
-    const user = await getQuery(
-      'SELECT * FROM Users WHERE username = ? OR email = ?',
-      [cleanId, cleanId.toLowerCase()]
-    );
+    const cleanId = String(identifier).trim();
+    const cleanPassword = String(password);
+
+    // 2. Verify user exists
+    const user = await User.findOne({
+      $or: [
+        { username: new RegExp(`^${escapeRegex(cleanId)}$`, 'i') },
+        { email: cleanId.toLowerCase() }
+      ]
+    }).lean();
 
     if (!user) {
-      return res.status(401).json({ error: 'Invalid username/email or password' });
+      return res.status(404).json({ error: 'User not found' });
     }
 
-    const isValidPassword = await bcrypt.compare(password, user.password_hash);
+    // 3. Ensure stored password exists before compare
+    const storedHash = user.password_hash || user.password;
+    if (!storedHash || typeof storedHash !== 'string') {
+      return res.status(401).json({ error: 'Invalid password' });
+    }
+
+    // 4. Compare password with bcrypt (defensively passed non-undefined strings)
+    const isValidPassword = await bcrypt.compare(cleanPassword, storedHash);
     if (!isValidPassword) {
-      return res.status(401).json({ error: 'Invalid username/email or password' });
+      return res.status(401).json({ error: 'Invalid password' });
     }
 
-    // Generate JWT
+    const userIdStr = user._id.toString();
+
+    // Generate JWT token
     const token = jwt.sign(
-      { id: user.id, username: user.username, email: user.email },
+      { id: userIdStr, username: user.username || cleanId, email: user.email || cleanId },
       JWT_SECRET,
       { expiresIn: '7d' }
     );
@@ -229,7 +261,7 @@ app.post('/api/auth/login', async (req, res) => {
     res.json({
       success: true,
       token,
-      user: { id: user.id, username: user.username, email: user.email, created_at: user.created_at }
+      user: { id: userIdStr, username: user.username || cleanId, email: user.email || cleanId, created_at: user.created_at || user.createdAt }
     });
   } catch (error) {
     console.error('Login error:', error);
@@ -240,11 +272,11 @@ app.post('/api/auth/login', async (req, res) => {
 // Get Logged In User Profile
 app.get('/api/auth/me', authenticateToken, async (req, res) => {
   try {
-    const user = await getQuery('SELECT id, username, email, created_at FROM Users WHERE id = ?', [req.user.id]);
+    const user = await User.findById(req.user.id).select('-password_hash').lean();
     if (!user) {
       return res.status(404).json({ error: 'User not found' });
     }
-    res.json(user);
+    res.json({ id: user._id.toString(), username: user.username, email: user.email, created_at: user.created_at });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -267,13 +299,15 @@ app.get('/api/sync', async (req, res) => {
 // Registered Users Count for Public Community Stats
 app.get('/api/stats/users', async (req, res) => {
   try {
-    const row = await getQuery("SELECT COUNT(*) AS totalUsers FROM Users WHERE email NOT LIKE '%@example.com' AND username NOT LIKE 'user_%'");
-    res.json({ totalUsers: row ? row.totalUsers : 0 });
+    const totalUsers = await User.countDocuments({
+      email: { $not: /@example\.com$/i },
+      username: { $not: /^user_/i }
+    });
+    res.json({ totalUsers });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
 });
-
 
 // Tab Statistics Endpoint (Protected & User-scoped)
 app.get('/api/stats', authenticateToken, async (req, res) => {
@@ -315,10 +349,7 @@ app.get('/api/problems', authenticateToken, async (req, res) => {
 // Get User Progress (Protected & User-scoped)
 app.get('/api/progress', authenticateToken, async (req, res) => {
   try {
-    const rows = await allQuery(
-      'SELECT problem_url, completed FROM UserProgress WHERE user_id = ? AND completed = 1',
-      [req.user.id]
-    );
+    const rows = await UserProgress.find({ user_id: req.user.id, completed: true }).lean();
     res.json(rows);
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -334,23 +365,19 @@ app.post('/api/progress/toggle', authenticateToken, async (req, res) => {
 
   const userId = req.user.id;
   const normUrl = normalizeUrl(problem_url);
-  const isCompleted = completed ? 1 : 0;
+  const isCompleted = Boolean(completed);
 
   try {
     if (isCompleted) {
-      await runQuery(
-        `INSERT INTO UserProgress (user_id, problem_url, completed)
-         VALUES (?, ?, 1)
-         ON CONFLICT(user_id, problem_url) DO UPDATE SET completed = 1, completed_at = CURRENT_TIMESTAMP`,
-        [userId, normUrl]
+      await UserProgress.findOneAndUpdate(
+        { user_id: userId, problem_url: normUrl },
+        { completed: true, completed_at: new Date() },
+        { upsert: true, new: true }
       );
     } else {
-      await runQuery(
-        `UPDATE UserProgress SET completed = 0 WHERE user_id = ? AND problem_url = ?`,
-        [userId, normUrl]
-      );
+      await UserProgress.deleteOne({ user_id: userId, problem_url: normUrl });
     }
-    res.json({ success: true, problem_url: normUrl, completed: Boolean(isCompleted) });
+    res.json({ success: true, problem_url: normUrl, completed: isCompleted });
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -359,7 +386,7 @@ app.post('/api/progress/toggle', authenticateToken, async (req, res) => {
 // Reset User Progress (Protected & User-scoped)
 app.post('/api/progress/reset', authenticateToken, async (req, res) => {
   try {
-    await runQuery('DELETE FROM UserProgress WHERE user_id = ?', [req.user.id]);
+    await UserProgress.deleteMany({ user_id: req.user.id });
     res.json({ success: true, message: 'Your progress reset successfully' });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -387,7 +414,7 @@ app.get('*', (req, res) => {
 
 // Initialization and Server Start
 async function startServer() {
-  await initDatabase();
+  await connectDB();
   await seedDatabaseIfNeeded();
 
   app.listen(PORT, () => {
